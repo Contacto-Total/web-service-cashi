@@ -882,8 +882,8 @@ public class CustomerSyncService {
             "direccion, distrito, provincia, departamento, " +
             "referencia_personal, numero_cuenta_linea_prestamo, " +
             "dias_mora, monto_mora, monto_capital, " +
-            "fecha_creacion, fecha_actualizacion, estado" +
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), 'ACTIVE') " +
+            "fecha_creacion, fecha_actualizacion" +
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW()) " +
             "ON DUPLICATE KEY UPDATE " +
             "id_inquilino = VALUES(id_inquilino), " +
             "nombre_inquilino = VALUES(nombre_inquilino), " +
