@@ -2475,8 +2475,10 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
         } else {
             List<String> columnsList = new ArrayList<>(columnsToUpdateSet);
 
+            // Sin COALESCE: el campo que llega vacío pisa la maestra, para que la ficha quede igual al archivo del
+            // día y no muestre valores que el cliente ya no envía. Solo se actualizan las columnas que trae el archivo.
             if ("sp".equalsIgnoreCase(importEngine)) {
-                // ===== Motor SP: staging + sp_importar_actualizar con COALESCE =====
+                // ===== Motor SP: staging + sp_importar_actualizar =====
                 List<Object[]> stagingRows = new ArrayList<>();
                 for (int i = 0; i < data.size(); i++) {
                     Map<String, Object> row = data.get(i);
@@ -2495,7 +2497,7 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
                     stagingRows.add(sArgs);
                 }
 
-                SpUpdateResult sp = runImportUpdateViaSp(tableInicial, sanitizedLinkField, true, columnsList, stagingRows);
+                SpUpdateResult sp = runImportUpdateViaSp(tableInicial, sanitizedLinkField, false, columnsList, stagingRows);
                 updatedInInicial = sp.updated();
                 notFoundInInicial = sp.notFound();
                 Set<String> updatedIdentificationCodes = sp.matchedLinks();
@@ -2512,8 +2514,7 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
             StringBuilder setClause = new StringBuilder();
             for (int i = 0; i < columnsList.size(); i++) {
                 if (i > 0) setClause.append(", ");
-                // Usar COALESCE para mantener valor existente si el nuevo es null
-                setClause.append(columnsList.get(i)).append(" = COALESCE(?, ").append(columnsList.get(i)).append(")");
+                setClause.append(columnsList.get(i)).append(" = ?");
             }
 
             String updateSql = "UPDATE " + tableInicial + " SET " + setClause +
