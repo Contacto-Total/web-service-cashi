@@ -10,9 +10,9 @@ import java.time.LocalDateTime;
 /**
  * REQ-2026-0049: copia completa de una cartera subida (inicial o diaria), con todas las columnas
  * y filas tal como llegaron, para descargarla después como el mismo archivo.
- * Esta tabla es la cabecera de la carga; las filas del archivo, sin comprimir, van en
- * cartera_carga_copia_fila (una por registro). Las copias anteriores al cambio tienen todo
- * comprimido en contenido (gzip de un JSON {columnas, filas}) y no tienen cabecera.
+ * Esta tabla es la cabecera de la carga. Las filas del archivo van, sin comprimir y en columnas
+ * con el nombre real de cada columna del archivo, en una tabla por subcartera: copia_<inquilino>_<cartera>_<subcartera>
+ * (tabla_filas), una fila por registro.
  */
 @Entity
 @Table(name = "cartera_carga_copia", indexes = {
@@ -49,13 +49,17 @@ public class CarteraCargaCopia {
     @Column(name = "columnas", nullable = false)
     private Integer columnas;
 
-    /** Nombres de las columnas del archivo, en su orden: JSON ["CJ", "NOMBRE", ...]. */
+    /** Nombres de las columnas tal como vinieron en el archivo, en su orden: JSON ["CJ", "NOMBRE", ...]. */
     @Lob
     @Column(name = "cabecera", columnDefinition = "LONGTEXT")
     private String cabecera;
 
-    /** Solo las copias anteriores: gzip de {"columnas": [...], "filas": [[...]]}. Las nuevas lo dejan vacío. */
+    /** Tabla de la subcartera donde están las filas de esta carga (cashi_db.copia_...). */
+    @Column(name = "tabla_filas", length = 64)
+    private String tablaFilas;
+
+    /** Columna de tabla_filas que corresponde a cada columna de la cabecera, en el mismo orden: JSON. */
     @Lob
-    @Column(name = "contenido", columnDefinition = "LONGBLOB")
-    private byte[] contenido;
+    @Column(name = "columnas_tabla", columnDefinition = "LONGTEXT")
+    private String columnasTabla;
 }
