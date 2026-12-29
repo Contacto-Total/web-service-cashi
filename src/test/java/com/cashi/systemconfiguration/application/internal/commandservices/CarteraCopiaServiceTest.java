@@ -3,124 +3,105 @@ package com.cashi.systemconfiguration.application.internal.commandservices;
 import com.cashi.customermanagement.domain.model.aggregates.CarteraCargaCopia;
 import com.cashi.customermanagement.infrastructure.persistence.jpa.repositories.CarteraCargaCopiaRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.PlatformTransactionManager;
 
-import java.time.LocalDate;
-import java.time.ZoneId;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
+import java.sql.Timestamp;
+import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
-/** REQ-2026-0049: copia completa de la cartera subida, sin comprimir (una fila por registro). */
+/** REQ-2026-0049: copia completa de la cartera subida, en columnas con el nombre real del archivo. */
 class CarteraCopiaServiceTest {
 
     private final ObjectMapper json = new ObjectMapper();
-    private JdbcTemplate jdbc;
-    private CarteraCargaCopiaRepository repo;
-    private final AtomicLong ids = new AtomicLong();
-
-    /** Lo que llegó a cartera_carga_copia_fila, por id de copia, en el orden de nro_fila. */
-    private final java.util.Map<Long, java.util.TreeMap<Integer, String>> tabla = new java.util.HashMap<>();
-    private int inserts;
-
-    @BeforeEach
-    void base() {
-        jdbc = mock(JdbcTemplate.class);
-        when(jdbc.update(anyString(), any(Object[].class))).thenAnswer(i -> {
-            String sql = i.getArgument(0);
-            Object[] p = java.util.Arrays.copyOfRange(i.getArguments(), 1, i.getArguments().length);
-            assertTrue(sql.startsWith("INSERT INTO cartera_carga_copia_fila (id_copia, nro_fila, datos) VALUES (?, ?, ?)"));
-            assertEquals(p.length, sql.chars().filter(ch -> ch == '?').count());
-            assertTrue(p.length / 3 <= CarteraCopiaService.FILAS_POR_INSERT);
-            inserts++;
-            for (int k = 0; k < p.length; k += 3) {
-                assertNull(tabla.computeIfAbsent((Long) p[k], x -> new java.util.TreeMap<>()).put((Integer) p[k + 1], (String) p[k + 2]),
-                        "nro_fila repetido");
-            }
-            return p.length / 3;
-        });
-        repo = mock(CarteraCargaCopiaRepository.class);
-        when(repo.saveAndFlush(any())).thenAnswer(i -> {
-            CarteraCargaCopia c = i.getArgument(0);
-            c.setId(ids.incrementAndGet());
-            return c;
-        });
-    }
-
-    private List<String> filasGuardadas(long idCopia) {
-        return new ArrayList<>(tabla.getOrDefault(idCopia, new java.util.TreeMap<>()).values());
-    }
 
     @Test
-    void laDiariaTomaLaFechaDelNombreYGuardaCadaFilaSinComprimir() {
-        when(repo.borrarCarga(any(), any(), any())).thenReturn(1);
-        CarteraCopiaService s = new CarteraCopiaService(repo, json, jdbc);
-
-        LocalDate f = s.guardar(36, "ACTUALIZACION", "Cartera_INNOVAG_2026-12-27.xls",
-                List.of("CJ", "NOMBRE", "MONTO"),
-                List.of(List.of("00123", "MUÑOZ", "1,234.50"), List.of("4552000011112222", "Ana")));
-
-        assertEquals(LocalDate.of(2026, 12, 27), f);
-        verify(repo).borrarCarga(36, "ACTUALIZACION", LocalDate.of(2026, 12, 27));
-        ArgumentCaptor<CarteraCargaCopia> c = ArgumentCaptor.forClass(CarteraCargaCopia.class);
-        verify(repo).saveAndFlush(c.capture());
-        CarteraCargaCopia g = c.getValue();
-        assertEquals(2, g.getRegistros());
-        assertEquals(3, g.getColumnas());
-        assertEquals("Cartera_INNOVAG_2026-12-27.xls", g.getNombreArchivo());
-        assertEquals("[\"CJ\",\"NOMBRE\",\"MONTO\"]", g.getCabecera());
-        assertNull(g.getContenido(), "ya no se comprime");
-
-        assertEquals(List.of(
-                "{\"CJ\":\"00123\",\"NOMBRE\":\"MUÑOZ\",\"MONTO\":\"1,234.50\"}",
-                "{\"CJ\":\"4552000011112222\",\"NOMBRE\":\"Ana\",\"MONTO\":\"\"}"), filasGuardadas(g.getId()),
-                "en el orden del archivo, el texto tal cual y la fila corta completa con vacío");
-    }
-
-    @Test
-    void unArchivoGrandeEntraEnVariosInsertsSinPerderFilas() {
-        List<List<String>> filas = new ArrayList<>();
-        for (int i = 1; i <= 1201; i++) {
-            filas.add(List.of(String.valueOf(i), "x"));
-        }
-        new CarteraCopiaService(repo, json, jdbc).guardar(27, "INICIAL", "TRD.xlsx", List.of("N", "X"), filas);
-        List<String> g = filasGuardadas(1);
-        assertEquals(1201, g.size());
-        assertEquals("{\"N\":\"1\",\"X\":\"x\"}", g.get(0));
-        assertEquals("{\"N\":\"1201\",\"X\":\"x\"}", g.get(1200));
-        assertEquals(1201, tabla.get(1L).lastKey());
-        assertEquals(3, inserts, "500 + 500 + 201");
-    }
-
-    @Test
-    void columnasRepetidasOSinNombreNoPierdenValores() {
-        assertEquals(List.of("A", "COLUMNA_2", "A_2", "A_3"), CarteraCopiaService.claves(List.of("A", " ", "A", "A")));
-        new CarteraCopiaService(repo, json, jdbc).guardar(27, "INICIAL", "x.xlsx",
-                java.util.Arrays.asList("A", null, "A"), List.of(List.of("1", "2", "3")));
-        assertEquals(List.of("{\"A\":\"1\",\"COLUMNA_2\":\"2\",\"A_2\":\"3\"}"), filasGuardadas(1));
-    }
-
-    @Test
-    void laInicialTomaLaFechaDeHoy() {
-        LocalDate f = new CarteraCopiaService(repo, json, jdbc).guardar(27, "INICIAL", "TRD_CASTIGO_202612.xlsx",
-                List.of("A"), List.of(List.of("1")));
-        assertEquals(LocalDate.now(ZoneId.of("America/Lima")), f);
+    void cadaColumnaDelArchivoTieneSuColumnaSinPerderNinguna() {
+        assertEquals(List.of("CJ", "NOMBRE", "COLUMNA_3"), CarteraCopiaService.claves(List.of("CJ", " NOMBRE ", "  ")));
+        assertEquals(List.of("CJ", "cj_2", "AÑO", "ano_2"), CarteraCopiaService.claves(List.of("CJ", "cj", "AÑO", "ano")),
+                "MySQL no distingue mayúsculas ni tildes en los nombres de columna");
+        assertEquals(List.of("id_copia_2", "NRO_FILA_2"), CarteraCopiaService.claves(List.of("id_copia", "NRO_FILA")),
+                "las columnas propias de la tabla quedan reservadas");
+        String largo = "X".repeat(70);
+        List<String> l = CarteraCopiaService.claves(List.of(largo, largo));
+        assertEquals("X".repeat(64), l.get(0));
+        assertEquals("X".repeat(62) + "_2", l.get(1));
+        assertEquals("A_B", CarteraCopiaService.claves(List.of("A\u0007B")).get(0));
+        assertEquals("`a``b`", CarteraCopiaService.id("a`b"));
     }
 
     @Test
     void rechazaTipoOFechaInvalidosSinGuardar() {
-        CarteraCopiaService s = new CarteraCopiaService(repo, json, jdbc);
+        CarteraCargaCopiaRepository repo = mock(CarteraCargaCopiaRepository.class);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        CarteraCopiaService s = new CarteraCopiaService(repo, json, jdbc, mock(PlatformTransactionManager.class));
         assertThrows(IllegalArgumentException.class, () -> s.guardar(1, "OTRO", "x_2026-12-01.xls", List.of("A"), List.of()));
         assertThrows(IllegalArgumentException.class, () -> s.guardar(1, "ACTUALIZACION", "sin_fecha.xls", List.of("A"), List.of()));
         assertThrows(IllegalArgumentException.class, () -> s.guardar(1, "ACTUALIZACION", "x_2026-12-01.xls", List.of(), List.of()));
-        verify(repo, never()).saveAndFlush(any());
-        verify(repo, never()).borrarCarga(any(), any(), any());
+        verifyNoInteractions(repo, jdbc);
+    }
+
+    /**
+     * Contra un MySQL real (COPIA_MYSQL_URL, con las tablas de cashi_db que usa): crea la tabla de la
+     * subcartera, agrega columnas nuevas, reemplaza la carga del mismo día y borra en cascada.
+     * El repositorio JPA se simula con SQL directo.
+     */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "COPIA_MYSQL_URL", matches = ".+")
+    void contraMysql() {
+        DriverManagerDataSource ds = new DriverManagerDataSource(System.getenv("COPIA_MYSQL_URL"),
+                System.getenv("COPIA_MYSQL_USER"), Objects.requireNonNullElse(System.getenv("COPIA_MYSQL_PASS"), ""));
+        JdbcTemplate jdbc = new JdbcTemplate(ds);
+        CarteraCargaCopiaRepository repo = mock(CarteraCargaCopiaRepository.class);
+        when(repo.borrarCarga(any(), any(), any())).thenAnswer(i -> jdbc.update(
+                "DELETE FROM cartera_carga_copia WHERE id_subcartera = ? AND tipo_carga = ? AND fecha_cartera = ?",
+                i.getArgument(0), i.getArgument(1), i.getArgument(2)));
+        when(repo.saveAndFlush(any())).thenAnswer(i -> {
+            CarteraCargaCopia c = i.getArgument(0);
+            jdbc.update("INSERT INTO cartera_carga_copia (id_subcartera, tipo_carga, fecha_cartera, nombre_archivo, fecha_subida, "
+                            + "registros, columnas, cabecera, tabla_filas, columnas_tabla) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    c.getSubPortfolioId(), c.getTipoCarga(), c.getFechaCartera(), c.getNombreArchivo(),
+                    Timestamp.valueOf(c.getFechaSubida()), c.getRegistros(), c.getColumnas(), c.getCabecera(),
+                    c.getTablaFilas(), c.getColumnasTabla());
+            c.setId(jdbc.queryForObject("SELECT MAX(id) FROM cartera_carga_copia", Long.class));
+            return c;
+        });
+        CarteraCopiaService s = new CarteraCopiaService(repo, json, jdbc, new DataSourceTransactionManager(ds));
+        int sub = Integer.parseInt(System.getenv("COPIA_MYSQL_SUB"));
+        String tabla = s.tabla(sub);
+
+        List<List<String>> filas = new ArrayList<>();
+        for (int i = 1; i <= 1201; i++) {
+            filas.add(List.of(String.format("%05d", i), "Muñoz; \"x\"", "9202040009812622"));
+        }
+        s.guardar(sub, "ACTUALIZACION", "Cartera_2026-12-27.xlsx", List.of("CJ", "NOMBRE", "CUENTA"), filas);
+        assertEquals(1201, jdbc.queryForObject("SELECT COUNT(*) FROM " + tabla, Integer.class));
+        assertEquals("00001|Muñoz; \"x\"|9202040009812622", jdbc.queryForObject(
+                "SELECT CONCAT_WS('|', CJ, NOMBRE, CUENTA) FROM " + tabla + " WHERE nro_fila = 1", String.class));
+
+        // Otro día trae una columna nueva y otra escrita distinto: se agrega solo la nueva
+        s.guardar(sub, "ACTUALIZACION", "Cartera_2026-12-28.xlsx", List.of("cj", "NOMBRE", "MORA"), List.of(List.of("1", "A", "30")));
+        List<String> cols = jdbc.queryForList("SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() "
+                + "AND table_name = ? ORDER BY ordinal_position", String.class, tabla);
+        assertEquals(List.of("id_copia", "nro_fila", "CJ", "NOMBRE", "CUENTA", "MORA"), cols);
+        assertEquals("[\"CJ\",\"NOMBRE\",\"MORA\"]", jdbc.queryForObject(
+                "SELECT columnas_tabla FROM cartera_carga_copia WHERE fecha_cartera = '2026-12-28'", String.class));
+        assertEquals("[\"cj\",\"NOMBRE\",\"MORA\"]", jdbc.queryForObject(
+                "SELECT cabecera FROM cartera_carga_copia WHERE fecha_cartera = '2026-12-28'", String.class));
+
+        // Se vuelve a subir el 27: reemplaza la copia y sus filas
+        s.guardar(sub, "ACTUALIZACION", "Cartera_2026-12-27.xlsx", List.of("CJ"), List.of(List.of("9")));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM cartera_carga_copia WHERE fecha_cartera = '2026-12-27'", Integer.class));
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM " + tabla, Integer.class), "1 del 27 nuevo + 1 del 28");
+
+        jdbc.update("DELETE FROM cartera_carga_copia WHERE id_subcartera = ?", sub);
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM " + tabla, Integer.class), "al borrar la cabecera se van sus filas");
     }
 }
