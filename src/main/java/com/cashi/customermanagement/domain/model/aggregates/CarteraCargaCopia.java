@@ -10,7 +10,9 @@ import java.time.LocalDateTime;
 /**
  * REQ-2026-0049: copia completa de una cartera subida (inicial o diaria), con todas las columnas
  * y filas tal como llegaron, para descargarla después como el mismo archivo.
- * El contenido va comprimido (gzip de un JSON {columnas, filas}) en una sola fila por carga.
+ * Esta tabla es la cabecera de la carga; las filas del archivo, sin comprimir, van en
+ * cartera_carga_copia_fila (una por registro). Las copias anteriores al cambio tienen todo
+ * comprimido en contenido (gzip de un JSON {columnas, filas}) y no tienen cabecera.
  */
 @Entity
 @Table(name = "cartera_carga_copia", indexes = {
@@ -47,7 +49,13 @@ public class CarteraCargaCopia {
     @Column(name = "columnas", nullable = false)
     private Integer columnas;
 
+    /** Nombres de las columnas del archivo, en su orden: JSON ["CJ", "NOMBRE", ...]. */
     @Lob
-    @Column(name = "contenido", nullable = false, columnDefinition = "LONGBLOB")
+    @Column(name = "cabecera", columnDefinition = "LONGTEXT")
+    private String cabecera;
+
+    /** Solo las copias anteriores: gzip de {"columnas": [...], "filas": [[...]]}. Las nuevas lo dejan vacío. */
+    @Lob
+    @Column(name = "contenido", columnDefinition = "LONGBLOB")
     private byte[] contenido;
 }
