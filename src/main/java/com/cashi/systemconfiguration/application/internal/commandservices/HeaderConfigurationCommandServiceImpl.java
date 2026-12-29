@@ -534,12 +534,7 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
      */
     private Set<String> codigosDeIdentificacion(String tableInicial, List<HeaderConfiguration> headersInicial,
                                                 String sanitizedLinkField, Set<String> valoresEnlace) {
-        String columnaCodigo = headersInicial.stream()
-                .filter(h -> h.getFieldDefinition() != null
-                        && "codigo_identificacion".equalsIgnoreCase(h.getFieldDefinition().getFieldCode()))
-                .map(h -> sanitizeColumnName(h.getHeaderName()))
-                .findFirst()
-                .orElse(null);
+        String columnaCodigo = columnaCodigoCliente(headersInicial);
         if (columnaCodigo == null || columnaCodigo.equalsIgnoreCase(sanitizedLinkField) || valoresEnlace.isEmpty()) {
             return valoresEnlace;
         }
@@ -1119,6 +1114,7 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
         }
 
         if ((insertedRows > 0 || updatedRows > 0) && loadType == LoadType.INICIAL) {
+            ajustarEstadoClientes(subPortfolioId, tableName, allHeaders, result);
             darEstadoInicial(subPortfolio, tableName, result);
         }
 
@@ -1375,10 +1371,94 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
         }
 
         if ((insertedRows > 0 || updatedRows > 0) && loadType == LoadType.INICIAL) {
+            ajustarEstadoClientes(subPortfolioId, tableName, allHeaders, result);
             darEstadoInicial(subPortfolio, tableName, result);
         }
 
         return result;
+    }
+
+    /**
+     * En las subcarteras de una fila por cliente (Financiera Oh), deja INACTIVE a los clientes que ya no están en la
+     * tabla inicial, con sus contactos de campañas activas bloqueados, y ACTIVE a los que sí. Las de una fila por deuda lo resuelven en HistorialCarteraService.registrar.
+     * Si la sincronización de clientes falló no se cambia ningún estado.
+     */
+    private void ajustarEstadoClientes(Integer subPortfolioId, String tabla, List<HeaderConfiguration> headersInicial,
+                                       Map<String, Object> result) {
+        if (columnasCartera(headersInicial) != null || result.containsKey("syncError")) {
+            return;
+        }
+        String columnaCodigo = columnaCodigoCliente(headersInicial);
+        if (columnaCodigo == null) {
+            logger.warn("Estado de clientes, subcartera {}: sin código de identificación enlazado; no se cambia ningún "
+                    + "estado", subPortfolioId);
+            return;
+        }
+        result.put("cartera", historialCarteraService.ajustarEstado(subPortfolioId, tabla, columnaCodigo).resumen());
+    }
+
+    /** Columna de la tabla inicial enlazada al código de identificación del cliente. Null si no hay ninguna. */
+    private String columnaCodigoCliente(List<HeaderConfiguration> headersInicial) {
+        return headersInicial.stream()
+                .filter(h -> h.getFieldDefinition() != null
+                        && "codigo_identificacion".equalsIgnoreCase(h.getFieldDefinition().getFieldCode()))
+                .map(h -> sanitizeColumnName(h.getHeaderName()))
+                .findFirst()
+                .orElse(null);
+    }
+
+    /**
+     * Retiros y reingresos de la carga diaria en las subcarteras de una fila por cliente (Financiera Oh). Solo si el
+     * enlace es el código del cliente y el archivo no es anterior a otra diaria ya cargada: uno atrasado traería la
+     * cartera de otro día. Devuelve los códigos que vuelven, para sincronizarlos y activarlos.
+     */
+    private Set<String> moverCarteraDiaria(Integer subPortfolioId, String tableInicial, String sanitizedLinkField,
+                                           String linkField, List<Map<String, Object>> data,
+                                           List<HeaderConfiguration> headersInicial,
+                                           List<HeaderConfiguration> headersActualizacion,
+                                           Map<String, HeaderConfiguration> inicialHeaderMap,
+                                           Set<String> columnasArchivo, LocalDate fechaArchivo, Map<String, Object> result) {
+        String columnaCodigo = columnaCodigoCliente(headersInicial);
+        if (columnaCodigo == null || !columnaCodigo.equalsIgnoreCase(sanitizedLinkField)) {
+            logger.warn("Carga diaria subcartera {}: el enlace {} no es el código del cliente ({}); no se registran "
+                    + "retiros ni reingresos", subPortfolioId, sanitizedLinkField, columnaCodigo);
+            return Set.of();
+        }
+        LocalDate ultima = ultimaDiariaCargada(subPortfolioId);
+        if (ultima != null && fechaArchivo.isBefore(ultima)) {
+            String advertencia = "El archivo es del " + fechaArchivo + " y ya se cargó el del " + ultima
+                    + ". Se actualizaron los datos, pero no se retiró ni reingresó a ningún cliente.";
+            logger.warn("Carga diaria subcartera {}: {}", subPortfolioId, advertencia);
+            result.put("advertenciaCartera", advertencia);
+            return Set.of();
+        }
+
+        List<String> columnas = new ArrayList<>();
+        columnas.add(sanitizedLinkField);
+        columnas.addAll(columnasArchivo);
+        columnas.addAll(columnasDerivadas(headersInicial, data, columnas));
+        HistorialCarteraService.MovimientoDiario movimiento = historialCarteraService.registrarDiaria(subPortfolioId,
+                tableInicial, columnas, filasParaInicial(data, linkField, headersActualizacion, columnas, inicialHeaderMap));
+        if (movimiento.advertencia() != null) {
+            result.put("advertenciaCartera", movimiento.advertencia());
+        } else {
+            result.put("cartera", movimiento.resumen());
+        }
+        return movimiento.reingresados();
+    }
+
+    /** Fecha más reciente, por nombre de archivo, de las diarias cargadas con éxito en los últimos 45 días. */
+    private LocalDate ultimaDiariaCargada(Integer subPortfolioId) {
+        LocalDate hoy = LocalDate.now();
+        return jdbcTemplate.queryForList("SELECT nombre_archivo FROM cashi_db.historial_importaciones WHERE id_subcartera = ? "
+                                + "AND ruta_archivo = ? AND estado = 'SUCCESS' AND fecha_procesamiento >= ?",
+                        String.class, subPortfolioId, DailyLoadHistoryService.RUTA_CARGA_DIARIA_MANUAL,
+                        java.sql.Date.valueOf(hoy.minusDays(45))).stream()
+                .map(DailyFileDateUtil::extractDate)
+                .flatMap(Optional::stream)
+                .filter(f -> !f.isAfter(hoy))
+                .max(LocalDate::compareTo)
+                .orElse(null);
     }
 
     /**
@@ -2633,6 +2713,13 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
                 logger.warn("Carga diaria subcartera {}: el enlace {} no es el identificador de deuda ({}); "
                         + "no se registran altas ni retiros", subPortfolioId, sanitizedLinkField, columnasCartera.cj());
             }
+        }
+
+        if (columnasCartera == null && !columnsToUpdateSet.isEmpty()) {
+            Set<String> reingresados = moverCarteraDiaria(subPortfolioId, tableInicial, sanitizedLinkField, linkField, data,
+                    headersInicial, headersActualizacion, inicialHeaderMap, columnsToUpdateSet, fechaArchivo, result);
+            codigosAltas.addAll(reingresados);
+            codigosAActivar.addAll(reingresados);
         }
 
         // ========== FASE 2.5: Marcar pago_cumplido segun la deuda total recibida ==========
