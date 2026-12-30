@@ -7,7 +7,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -26,23 +25,25 @@ import java.util.regex.Pattern;
  * descargarla después desde Reportes > Cartera actualizada. Si el mismo día se vuelve a subir,
  * la copia se reemplaza.
  * <p>
- * La copia se ve en la BD como el archivo: cartera_carga_copia es la cabecera de cada carga y las
- * filas van en una tabla por subcartera, copia_&lt;inquilino&gt;_&lt;cartera&gt;_&lt;subcartera&gt;, con una
- * columna por cada columna del archivo (su mismo nombre) más id_copia y nro_fila. La tabla se crea
- * en la primera carga y, si un archivo trae una columna nueva, se le agrega.
+ * Cada carga queda en su propia tabla de cashi_historico_db, con el mismo nombre que la tabla
+ * histórica de la carga diaria (ini_&lt;inquilino&gt;_&lt;cartera&gt;_&lt;subcartera&gt;_yyyy_MM_dd) pero con
+ * otro prefijo: cd_ para la carga diaria y cm_ para la carga inicial de mes. La fecha es la de la
+ * cartera. La tabla tiene nro_fila y una columna por cada columna del archivo, con su mismo nombre.
+ * cashi_db.cartera_carga_copia es la cabecera de cada carga (archivo, fecha, registros, tabla).
  */
 @Service
 public class CarteraCopiaService {
 
     private static final Logger logger = LoggerFactory.getLogger(CarteraCopiaService.class);
     private static final ZoneId LIMA = ZoneId.of("America/Lima");
-    private static final Pattern TABLA_VALIDA = Pattern.compile("copia_[a-z0-9_]{1,58}");
+    public static final String ESQUEMA = "cashi_historico_db";
+    static final Pattern TABLA_VALIDA = Pattern.compile("c[dm]_[a-z0-9_]{1,40}_\\d{4}_\\d{2}_\\d{2}");
     /** Tope de valores por INSERT (MySQL admite 65.535 parámetros por sentencia). */
     static final int PARAMETROS_POR_INSERT = 60_000;
     static final int FILAS_POR_INSERT = 500;
     /** Largo máximo de un nombre de columna en MySQL. */
     static final int LARGO_COLUMNA = 64;
-    private static final List<String> RESERVADAS = List.of("id_copia", "nro_fila");
+    private static final List<String> RESERVADAS = List.of("nro_fila");
 
     public static final String TIPO_INICIAL = "INICIAL";
     public static final String TIPO_DIARIA = "ACTUALIZACION";
@@ -78,10 +79,17 @@ public class CarteraCopiaService {
                 : LocalDate.now(LIMA);
         List<List<String>> datos = filas == null ? List.of() : filas;
         List<String> nombres = columnas.stream().map(c -> c == null ? "" : c).toList();
-        String tabla = tabla(subPortfolioId);
+        List<String> enTabla = claves(nombres);
+        String tabla = tabla(subPortfolioId, tipoCarga, fecha);
 
-        // El CREATE / ALTER va antes y fuera de la transacción: en MySQL un DDL la cerraría a la mitad
-        List<String> enTabla = prepararTabla(tabla, nombres);
+        // Se llena una tabla aparte y recién al final toma el nombre definitivo: si algo falla a la
+        // mitad, la copia anterior del mismo día sigue intacta. Los CREATE / RENAME van fuera de
+        // la transacción porque en MySQL un DDL la cerraría.
+        String nueva = tabla + "_nueva";
+        jdbc.execute("DROP TABLE IF EXISTS " + q(nueva));
+        jdbc.execute(crear(nueva, enTabla));
+        insertarFilas(nueva, enTabla, datos);
+        reemplazar(nueva, tabla);
 
         CarteraCargaCopia copia = new CarteraCargaCopia();
         copia.setSubPortfolioId(subPortfolioId);
@@ -96,94 +104,70 @@ public class CarteraCopiaService {
         copia.setColumnasTabla(json(enTabla));
 
         int reemplazadas = tx.execute(estado -> {
-            // Las filas de la copia reemplazada se borran solas (FK con ON DELETE CASCADE)
             int r = repository.borrarCarga(subPortfolioId, tipoCarga, fecha);
             repository.saveAndFlush(copia);
-            insertarFilas(tabla, copia.getId(), enTabla, datos);
             return r;
         });
-        logger.info("Copia de cartera guardada: id={}, tabla={}, subcartera={}, tipo={}, fecha={}, archivo={}, filas={}, columnas={}, reemplaza={}",
-                copia.getId(), tabla, subPortfolioId, tipoCarga, fecha, fileName, datos.size(), nombres.size(), reemplazadas);
+        logger.info("Copia de cartera guardada: id={}, tabla={}.{}, subcartera={}, tipo={}, fecha={}, archivo={}, filas={}, columnas={}, reemplaza={}",
+                copia.getId(), ESQUEMA, tabla, subPortfolioId, tipoCarga, fecha, fileName, datos.size(), nombres.size(), reemplazadas);
         return fecha;
     }
 
-    /** copia_ + el mismo nombre base que las tablas ini_ de la subcartera (inquilino_cartera_subcartera). */
-    String tabla(Integer subPortfolioId) {
-        List<String> base = jdbc.query("SELECT i.codigo_inquilino, c.codigo_cartera, s.codigo_subcartera FROM subcarteras s "
-                        + "JOIN carteras c ON c.id = s.id_cartera JOIN inquilinos i ON i.id = c.id_inquilino WHERE s.id = ?",
+    /** cd_ (diaria) o cm_ (inicial de mes) + inquilino_cartera_subcartera + _yyyy_MM_dd. */
+    String tabla(Integer subPortfolioId, String tipoCarga, LocalDate fecha) {
+        List<String> base = jdbc.query("SELECT i.codigo_inquilino, c.codigo_cartera, s.codigo_subcartera FROM cashi_db.subcarteras s "
+                        + "JOIN cashi_db.carteras c ON c.id = s.id_cartera JOIN cashi_db.inquilinos i ON i.id = c.id_inquilino WHERE s.id = ?",
                 (rs, n) -> (rs.getString(1) + "_" + rs.getString(2) + "_" + rs.getString(3)).toLowerCase(Locale.ROOT),
                 subPortfolioId);
         if (base.isEmpty()) {
             throw new IllegalArgumentException("No existe la subcartera " + subPortfolioId);
         }
-        String tabla = "copia_" + base.get(0);
+        String prefijo = TIPO_DIARIA.equals(tipoCarga) ? "cd_" : "cm_";
+        String tabla = prefijo + base.get(0) + "_" + DailyFileDateUtil.toArchiveDate(fecha);
         if (!TABLA_VALIDA.matcher(tabla).matches()) {
             throw new IllegalStateException("Nombre de tabla no válido para la copia: " + tabla);
         }
         return tabla;
     }
 
-    /**
-     * Crea la tabla de la subcartera si no existe y le agrega las columnas que falten. Devuelve, para
-     * cada columna del archivo, el nombre de la columna de la tabla donde va.
-     */
-    List<String> prepararTabla(String tabla, List<String> nombres) {
-        jdbc.execute("CREATE TABLE IF NOT EXISTS " + tabla + " ("
-                + " id_copia BIGINT NOT NULL,"
-                + " nro_fila INT NOT NULL,"
-                + " PRIMARY KEY (id_copia, nro_fila),"
-                + " CONSTRAINT fk_" + tabla + " FOREIGN KEY (id_copia) REFERENCES cartera_carga_copia (id) ON DELETE CASCADE"
-                + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-        List<String> deseadas = claves(nombres);
-        for (int intento = 0; ; intento++) {
-            Map<String, String> existentes = new HashMap<>();
-            jdbc.query("SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?",
-                    rs -> { existentes.put(normal(rs.getString(1)), rs.getString(1)); }, tabla);
-            List<String> enTabla = new ArrayList<>(deseadas.size());
-            List<String> nuevas = new ArrayList<>();
-            for (String d : deseadas) {
-                String e = existentes.get(normal(d));
-                enTabla.add(e != null ? e : d);
-                if (e == null) {
-                    nuevas.add(d);
-                }
-            }
-            if (nuevas.isEmpty()) {
-                return enTabla;
-            }
-            StringBuilder alter = new StringBuilder("ALTER TABLE ").append(tabla);
-            for (int i = 0; i < nuevas.size(); i++) {
-                alter.append(i == 0 ? " " : ", ").append("ADD COLUMN ").append(id(nuevas.get(i))).append(" TEXT NULL");
-            }
-            try {
-                jdbc.execute(alter.toString());
-                logger.info("Tabla {}: {} columna(s) nueva(s): {}", tabla, nuevas.size(), nuevas);
-                return enTabla;
-            } catch (DataAccessException e) {
-                // Otra carga de la misma subcartera agregó la columna al mismo tiempo: se vuelve a leer
-                if (intento >= 2) {
-                    throw e;
-                }
-                logger.warn("Tabla {}: no se pudieron agregar columnas ({}), se reintenta", tabla, e.getMessage());
-            }
+    private static String crear(String tabla, List<String> columnas) {
+        StringBuilder sql = new StringBuilder("CREATE TABLE ").append(q(tabla)).append(" (nro_fila INT NOT NULL");
+        for (String c : columnas) {
+            sql.append(", ").append(id(c)).append(" TEXT NULL");
+        }
+        return sql.append(", PRIMARY KEY (nro_fila)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci").toString();
+    }
+
+    /** La tabla llena toma el nombre definitivo; la que había del mismo día se borra. */
+    private void reemplazar(String nueva, String tabla) {
+        Integer existe = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+                Integer.class, ESQUEMA, tabla);
+        if (existe != null && existe > 0) {
+            String vieja = tabla + "_vieja";
+            jdbc.execute("DROP TABLE IF EXISTS " + q(vieja));
+            // Un solo RENAME: MySQL cambia los dos nombres a la vez
+            jdbc.execute("RENAME TABLE " + q(tabla) + " TO " + q(vieja) + ", " + q(nueva) + " TO " + q(tabla));
+            jdbc.execute("DROP TABLE IF EXISTS " + q(vieja));
+        } else {
+            jdbc.execute("RENAME TABLE " + q(nueva) + " TO " + q(tabla));
         }
     }
 
-    private void insertarFilas(String tabla, Long idCopia, List<String> columnas, List<List<String>> filas) {
-        StringBuilder cabeza = new StringBuilder("INSERT INTO ").append(tabla).append(" (id_copia, nro_fila");
+    private void insertarFilas(String tabla, List<String> columnas, List<List<String>> filas) {
+        StringBuilder cabeza = new StringBuilder("INSERT INTO ").append(q(tabla)).append(" (nro_fila");
         for (String c : columnas) {
             cabeza.append(", ").append(id(c));
         }
         cabeza.append(") VALUES ");
-        String marcas = "(" + String.join(", ", Collections.nCopies(columnas.size() + 2, "?")) + ")";
-        int porInsert = Math.max(1, Math.min(FILAS_POR_INSERT, PARAMETROS_POR_INSERT / (columnas.size() + 2)));
+        String marcas = "(" + String.join(", ", Collections.nCopies(columnas.size() + 1, "?")) + ")";
+        int porInsert = Math.max(1, Math.min(FILAS_POR_INSERT, PARAMETROS_POR_INSERT / (columnas.size() + 1)));
         for (int desde = 0; desde < filas.size(); desde += porInsert) {
             int hasta = Math.min(desde + porInsert, filas.size());
             StringBuilder sql = new StringBuilder(cabeza);
-            List<Object> params = new ArrayList<>((hasta - desde) * (columnas.size() + 2));
+            List<Object> params = new ArrayList<>((hasta - desde) * (columnas.size() + 1));
             for (int i = desde; i < hasta; i++) {
                 sql.append(i == desde ? "" : ", ").append(marcas);
-                params.add(idCopia);
                 params.add(i + 1);
                 List<String> fila = filas.get(i);
                 for (int k = 0; k < columnas.size(); k++) {
@@ -237,6 +221,11 @@ public class CarteraCopiaService {
 
     static String id(String columna) {
         return "`" + columna.replace("`", "``") + "`";
+    }
+
+    /** Tabla de cashi_historico_db, con el nombre entre comillas. */
+    private static String q(String tabla) {
+        return ESQUEMA + "." + id(tabla);
     }
 
     private String json(Object o) {
