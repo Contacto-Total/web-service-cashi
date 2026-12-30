@@ -11,8 +11,9 @@ import java.time.LocalDateTime;
  * REQ-2026-0049: copia completa de una cartera subida (inicial o diaria), con todas las columnas
  * y filas tal como llegaron, para descargarla después como el mismo archivo.
  * Esta tabla es la cabecera de la carga. Las filas del archivo van, sin comprimir y en columnas
- * con el nombre real de cada columna del archivo, en una tabla por subcartera: copia_<inquilino>_<cartera>_<subcartera>
- * (tabla_filas), una fila por registro.
+ * con el nombre real de cada columna del archivo, en una tabla propia de cashi_historico_db
+ * (tabla_filas): cd_<inquilino>_<cartera>_<subcartera>_yyyy_MM_dd la diaria y cm_..._yyyy_MM_dd la
+ * inicial de mes, una fila por registro.
  */
 @Entity
 @Table(name = "cartera_carga_copia", indexes = {
@@ -54,7 +55,7 @@ public class CarteraCargaCopia {
     @Column(name = "cabecera", columnDefinition = "LONGTEXT")
     private String cabecera;
 
-    /** Tabla de la subcartera donde están las filas de esta carga (cashi_db.copia_...). */
+    /** Tabla de cashi_historico_db con las filas de esta carga (cd_... o cm_...). */
     @Column(name = "tabla_filas", length = 64)
     private String tablaFilas;
 
