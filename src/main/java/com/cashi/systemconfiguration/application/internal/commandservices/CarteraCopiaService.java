@@ -113,6 +113,46 @@ public class CarteraCopiaService {
         return fecha;
     }
 
+    /**
+     * Filas de esos clientes en la copia de la última carga inicial de la subcartera, por código y con los nombres
+     * de columna del archivo; las celdas vacías van en null. Vacío si no hay copia o si no tiene la columna del código.
+     */
+    public Map<String, Map<String, Object>> filasDeUltimaInicial(Integer subPortfolioId, String columnaCodigo,
+                                                                 Collection<String> codigos) {
+        Map<String, Map<String, Object>> filas = new HashMap<>();
+        if (codigos.isEmpty()) {
+            return filas;
+        }
+        List<String> tablas = jdbc.queryForList("SELECT tabla_filas FROM cashi_db.cartera_carga_copia "
+                + "WHERE id_subcartera = ? AND tipo_carga = ? ORDER BY fecha_cartera DESC, id DESC LIMIT 1",
+                String.class, subPortfolioId, TIPO_INICIAL);
+        String tabla = tablas.isEmpty() ? null : tablas.get(0);
+        if (tabla == null || !TABLA_VALIDA.matcher(tabla).matches()) {
+            logger.warn("Subcartera {}: no hay copia de la carga inicial (tabla {})", subPortfolioId, tabla);
+            return filas;
+        }
+        List<String> columna = jdbc.queryForList("SELECT column_name FROM information_schema.columns "
+                + "WHERE table_schema = ? AND table_name = ?", String.class, ESQUEMA, tabla).stream()
+                .filter(c -> normal(c).equals(normal(columnaCodigo))).toList();
+        if (columna.isEmpty()) {
+            logger.warn("Subcartera {}: la copia {} no existe o no tiene la columna {}", subPortfolioId, tabla, columnaCodigo);
+            return filas;
+        }
+        String codigo = "TRIM(" + id(columna.get(0)) + ")";
+        List<String> lista = new ArrayList<>(codigos);
+        for (int i = 0; i < lista.size(); i += FILAS_POR_INSERT) {
+            List<String> parte = lista.subList(i, Math.min(i + FILAS_POR_INSERT, lista.size()));
+            for (Map<String, Object> leida : jdbc.queryForList("SELECT * FROM " + q(tabla) + " WHERE " + codigo + " IN ("
+                    + String.join(", ", Collections.nCopies(parte.size(), "?")) + ") ORDER BY nro_fila", parte.toArray())) {
+                Map<String, Object> fila = new LinkedHashMap<>();
+                leida.forEach((c, v) -> fila.put(c, v == null || v.toString().isBlank() ? null : v));
+                fila.remove("nro_fila");
+                filas.put(leida.get(columna.get(0)).toString().trim(), fila);
+            }
+        }
+        return filas;
+    }
+
     /** cd_ (diaria) o cm_ (inicial de mes) + inquilino_cartera_subcartera + _yyyy_MM_dd. */
     String tabla(Integer subPortfolioId, String tipoCarga, LocalDate fecha) {
         List<String> base = jdbc.query("SELECT i.codigo_inquilino, c.codigo_cartera, s.codigo_subcartera FROM cashi_db.subcarteras s "

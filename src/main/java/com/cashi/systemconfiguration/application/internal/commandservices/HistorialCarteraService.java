@@ -384,13 +384,16 @@ public class HistorialCarteraService {
         return new CambioEstado(inactivados, volvieron.size(), contactos);
     }
 
-    /** Retiros y reingresos de una carga diaria; advertencia va con texto cuando no se aplicaron. */
-    public record MovimientoDiario(int retirados, Set<String> reingresados, int contactosBloqueados, String advertencia) {
+    /**
+     * Retiros de una carga diaria y códigos de los que vuelven, que todavía no están en la tabla dinámica;
+     * advertencia va con texto cuando no se aplicaron.
+     */
+    public record MovimientoDiario(int retirados, Set<String> vuelven, int contactosBloqueados, String advertencia) {
 
-        public Map<String, Object> resumen() {
+        public Map<String, Object> resumen(int reingresados) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("clientesRetirados", retirados);
-            m.put("clientesReingresados", reingresados.size());
+            m.put("clientesReingresados", reingresados);
             m.put("contactosBloqueados", contactosBloqueados);
             return m;
         }
@@ -399,26 +402,18 @@ public class HistorialCarteraService {
     /**
      * Carga diaria de una subcartera de una fila por cliente. El cliente de la tabla dinámica que no viene en el
      * archivo sale de ella, queda INACTIVE y sus contactos de campañas activas dejan de marcarse. El que estaba
-     * INACTIVE en esta misma subcartera y vuelve a venir se inserta otra vez; se activa después de sincronizarlo.
-     * columnas[0] es el código del cliente. Si falta más del 20 % de la cartera no se mueve a nadie: es un archivo
+     * INACTIVE en esta misma subcartera y vuelve a venir se devuelve en vuelven: quien llama arma su fila, porque la
+     * diaria no trae sus teléfonos ni su dirección. Si falta más del 20 % de la cartera no se mueve a nadie: es un archivo
      * incompleto o de otra subcartera.
      */
-    public MovimientoDiario registrarDiaria(Integer subcarteraId, String tabla, List<String> columnas,
-                                            List<Object[]> filas) {
-        String columnaCodigo = columnas.get(0);
-        Map<String, Object[]> archivo = new LinkedHashMap<>();
-        for (Object[] f : filas) {
-            String codigo = limpio(f[0]);
-            if (codigo != null) {
-                archivo.putIfAbsent(codigo, f);
-            }
-        }
+    public MovimientoDiario registrarDiaria(Integer subcarteraId, String tabla, String columnaCodigo,
+                                            Set<String> archivo) {
         Set<String> enTabla = new HashSet<>();
         List<String> faltan = new ArrayList<>();
         jdbcTemplate.query("SELECT `" + columnaCodigo + "` FROM `" + tabla + "`", rs -> {
             String guardado = rs.getString(1);
             String codigo = limpio(guardado);
-            if (codigo != null && enTabla.add(codigo) && !archivo.containsKey(codigo)) {
+            if (codigo != null && enTabla.add(codigo) && !archivo.contains(codigo)) {
                 faltan.add(guardado);
             }
         });
@@ -443,7 +438,7 @@ public class HistorialCarteraService {
             contactos += bloquearContactos(subcarteraId, documentos);
         }
 
-        List<String> fueraDeTabla = archivo.keySet().stream().filter(c -> !enTabla.contains(c)).toList();
+        List<String> fueraDeTabla = archivo.stream().filter(c -> !enTabla.contains(c)).toList();
         Set<String> vuelven = new LinkedHashSet<>();
         for (List<String> parte : bloques(fueraDeTabla)) {
             List<Object> args = new ArrayList<>();
@@ -453,10 +448,7 @@ public class HistorialCarteraService {
                     + "WHERE id_subcartera = ? AND codigo_identificacion IN (" + marcadores(parte.size())
                     + ") AND estado = 'INACTIVE'", String.class, args.toArray()));
         }
-        if (!vuelven.isEmpty()) {
-            insertarCjNuevos(tabla, columnas, vuelven.stream().map(archivo::get).filter(f -> f != null).toList(), columnaCodigo);
-        }
-        logger.info("Carga diaria subcartera {}: {} clientes retirados, {} reingresados, {} contactos bloqueados",
+        logger.info("Carga diaria subcartera {}: {} clientes retirados, {} que vuelven, {} contactos bloqueados",
                 subcarteraId, faltan.size(), vuelven.size(), contactos);
         return new MovimientoDiario(faltan.size(), vuelven, contactos, null);
     }

@@ -69,6 +69,7 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
     private final CustomerSyncService customerSyncService;
     private final TransactionTemplate transactionTemplate;
     private final HistorialCarteraService historialCarteraService;
+    private final CarteraCopiaService carteraCopiaService;
 
     // Tamaño del batch para operaciones de carga de identificadores (previene problemas de memoria)
     private static final int BATCH_SIZE_FOR_IDENTIFIER_LOAD = 10000;
@@ -87,7 +88,8 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
             ContactMethodRepository contactMethodRepository,
             CustomerSyncService customerSyncService,
             TransactionTemplate transactionTemplate,
-            HistorialCarteraService historialCarteraService) {
+            HistorialCarteraService historialCarteraService,
+            CarteraCopiaService carteraCopiaService) {
         this.headerConfigurationRepository = headerConfigurationRepository;
         this.subPortfolioRepository = subPortfolioRepository;
         this.fieldDefinitionRepository = fieldDefinitionRepository;
@@ -97,6 +99,7 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
         this.customerSyncService = customerSyncService;
         this.transactionTemplate = transactionTemplate;
         this.historialCarteraService = historialCarteraService;
+        this.carteraCopiaService = carteraCopiaService;
     }
 
     @Override
@@ -1437,14 +1440,91 @@ public class HeaderConfigurationCommandServiceImpl implements HeaderConfiguratio
         columnas.add(sanitizedLinkField);
         columnas.addAll(columnasArchivo);
         columnas.addAll(columnasDerivadas(headersInicial, data, columnas));
-        HistorialCarteraService.MovimientoDiario movimiento = historialCarteraService.registrarDiaria(subPortfolioId,
-                tableInicial, columnas, filasParaInicial(data, linkField, headersActualizacion, columnas, inicialHeaderMap));
+        Map<String, Object[]> archivo = new LinkedHashMap<>();
+        for (Object[] fila : filasParaInicial(data, linkField, headersActualizacion, columnas, inicialHeaderMap)) {
+            archivo.putIfAbsent(fila[0].toString(), fila);
+        }
+        HistorialCarteraService.MovimientoDiario movimiento = historialCarteraService.registrarDiaria(
+                subPortfolioId, tableInicial, sanitizedLinkField, archivo.keySet());
         if (movimiento.advertencia() != null) {
             result.put("advertenciaCartera", movimiento.advertencia());
-        } else {
-            result.put("cartera", movimiento.resumen());
+            return Set.of();
         }
-        return movimiento.reingresados();
+        Set<String> reingresados = reingresar(subPortfolioId, tableInicial, headersInicial, columnas, archivo,
+                movimiento.vuelven());
+        int sinDatos = movimiento.vuelven().size() - reingresados.size();
+        if (sinDatos > 0) {
+            String advertencia = sinDatos + (sinDatos == 1
+                    ? " cliente que vuelve no se reingresó" : " clientes que vuelven no se reingresaron")
+                    + ": no se encontraron sus datos en la copia de la última carga inicial. "
+                    + (sinDatos == 1 ? "Sigue inactivo." : "Siguen inactivos.");
+            logger.warn("Carga diaria subcartera {}: {}", subPortfolioId, advertencia);
+            result.put("advertenciaCartera", advertencia);
+        }
+        result.put("cartera", movimiento.resumen(reingresados.size()));
+        return reingresados;
+    }
+
+    /**
+     * Inserta en la tabla inicial a los clientes que vuelven. La diaria no trae teléfonos, dirección ni nombre
+     * completo, y al sincronizar una fila sin teléfonos se borran los de la ficha: la fila se arma con la copia de la
+     * última carga inicial, con las mismas reglas de esa carga, y encima van las columnas de la diaria. Al que no está
+     * en la copia no se le inserta. Devuelve los códigos insertados.
+     */
+    private Set<String> reingresar(Integer subPortfolioId, String tableInicial, List<HeaderConfiguration> headersInicial,
+                                   List<String> columnasDiaria, Map<String, Object[]> archivo, Set<String> vuelven) {
+        if (vuelven.isEmpty()) {
+            return Set.of();
+        }
+        String cabeceraCodigo = headersInicial.stream()
+                .filter(h -> sanitizeColumnName(h.getHeaderName()).equalsIgnoreCase(columnasDiaria.get(0)))
+                .map(h -> h.getSourceField() != null && !h.getSourceField().isBlank() ? h.getSourceField() : h.getHeaderName())
+                .findFirst().orElse(columnasDiaria.get(0));
+        Map<String, Map<String, Object>> copia = carteraCopiaService.filasDeUltimaInicial(subPortfolioId, cabeceraCodigo, vuelven);
+
+        Set<String> columnasCopia = copia.values().stream().limit(1).flatMap(f -> f.keySet().stream())
+                .map(this::normalizeHeaderName).collect(Collectors.toSet());
+        Set<String> enDiaria = new HashSet<>();
+        columnasDiaria.forEach(c -> enDiaria.add(c.toLowerCase()));
+        List<HeaderConfiguration> soloInicial = headersInicial.stream()
+                .filter(h -> enDiaria.add(sanitizeColumnName(h.getHeaderName()).toLowerCase()))
+                .filter(h -> isOptionalBooleanHeader(h) || cabeceraEnArchivo(h, columnasCopia))
+                .toList();
+        List<String> columnas = new ArrayList<>(columnasDiaria);
+        soloInicial.forEach(h -> columnas.add(sanitizeColumnName(h.getHeaderName())));
+
+        List<Object[]> filas = new ArrayList<>();
+        Set<String> codigos = new LinkedHashSet<>();
+        for (String codigo : vuelven) {
+            Map<String, Object> filaInicial = copia.get(codigo);
+            Object[] filaDiaria = archivo.get(codigo);
+            if (filaInicial == null || filaDiaria == null) {
+                continue;
+            }
+            try {
+                List<Object> valores = new ArrayList<>(Arrays.asList(filaDiaria));
+                valores.addAll(prepareRowData(filaInicial, soloInicial, LoadType.INICIAL, 0).getValues());
+                filas.add(valores.toArray());
+                codigos.add(codigo);
+            } catch (IllegalArgumentException e) {
+                logger.warn("Subcartera {}: no se pudo recuperar a un cliente de la copia de la inicial: {}",
+                        subPortfolioId, e.getMessage());
+            }
+        }
+        historialCarteraService.insertarCjNuevos(tableInicial, columnas, filas, columnas.get(0));
+        logger.info("Carga diaria subcartera {}: {} clientes reingresados con los datos de la última inicial",
+                subPortfolioId, codigos.size());
+        return codigos;
+    }
+
+    /** La cabecera viene en el archivo: por su columna de origen, su nombre o uno de sus alias. */
+    private boolean cabeceraEnArchivo(HeaderConfiguration h, Set<String> columnasArchivo) {
+        if (h.getSourceField() != null && !h.getSourceField().isBlank()) {
+            return origenEnArchivo(columnasArchivo, h.getSourceField());
+        }
+        return columnasArchivo.contains(normalizeHeaderName(h.getHeaderName()))
+                || h.getAliases() != null && h.getAliases().stream()
+                        .anyMatch(a -> columnasArchivo.contains(normalizeHeaderName(a.getAlias())));
     }
 
     /** Fecha más reciente, por nombre de archivo, de las diarias cargadas con éxito en los últimos 45 días. */
